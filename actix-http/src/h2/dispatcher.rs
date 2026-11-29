@@ -46,7 +46,7 @@ pin_project! {
         first_head_timer: Option<Pin<Box<Sleep>>>,
         ping_pong: Option<H2PingPong>,
         idle: Option<H2Idle>,
-        hard_close: Option<Pin<Box<Sleep>>>,
+        hard_close: Option<H2Idle>,
         graceful_shutdown: Option<GracefulShutdownFuture>,
         _phantom: PhantomData<B>
     }
@@ -233,6 +233,7 @@ where
                     let open = this
                         .idle
                         .as_ref()
+                        .or(this.hard_close.as_ref())
                         .map(|idle| OpenStream::new(&idle.streams));
 
                     // multiplex request handling with spawn task
@@ -291,12 +292,12 @@ where
                     if this
                         .hard_close
                         .as_mut()
-                        .is_some_and(|timer| timer.as_mut().poll(cx).is_ready()) =>
+                        .is_some_and(|close| close.poll_idle(this.config.now(), cx)) =>
                 {
-                    // The idle close's GOAWAY went out a keep-alive ago and the graceful close
-                    // has not finished, so the peer has not completed it. Close without waiting
-                    // for it: send GOAWAY(NO_ERROR) if the socket takes it, then drop the
-                    // connection either way.
+                    // The idle close's GOAWAY went out a keep-alive ago, no stream has been open
+                    // since, and the graceful close has not finished, so the peer has not
+                    // completed it. Close without waiting for it: send GOAWAY(NO_ERROR) if the
+                    // socket takes it, then drop the connection either way.
                     this.connection.abrupt_shutdown(Reason::NO_ERROR);
                     let _ = Pin::new(&mut this.connection).poll_accept(cx);
                     return Poll::Ready(Ok(()));
@@ -313,12 +314,16 @@ where
                     this.connection.graceful_shutdown();
 
                     // A peer that never completes that close is closed one keep-alive later,
-                    // whatever h2 does with the shutdown PING meanwhile (hisn #4284).
+                    // whatever h2 does with the shutdown PING meanwhile (hisn #4284). A stream
+                    // accepted in the GOAWAY's round trip was promised service (RFC 9113 section
+                    // 6.8), so while one is open the hard close waits, and its keep-alive then
+                    // counts from the last stream's end, as the idle close's does (hisn #5056).
                     if let Some(mut idle) = this.idle.take() {
                         idle.timer
                             .as_mut()
                             .reset((this.config.now() + idle.dur).into());
-                        this.hard_close = Some(idle.timer);
+                        idle.armed = true;
+                        this.hard_close = Some(idle);
                     }
                 }
 

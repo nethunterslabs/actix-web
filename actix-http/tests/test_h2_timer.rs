@@ -184,6 +184,7 @@ async fn h2_first_request_head_timeout() {
 
 /// Starts an h2 server with a 1 s keep-alive and a 1 s send stall timeout whose handler answers
 /// `/slow` with six chunks half a second apart (3 s in all), `/gap` with two chunks 2 s apart,
+/// `/late` with a 4-byte body after 3 s,
 /// `/body` with a 5-byte body, `/big` with one 64 KiB chunk, `/drip` with 64 KiB in 5-byte
 /// chunks and anything else with an empty 200.
 /// The size of `/big` and, to within a chunk, `/drip`.
@@ -225,6 +226,12 @@ fn idle_server() -> (std::net::SocketAddr, actix_server::ServerHandle) {
                                     Response::ok()
                                         .set_body(actix_http::body::BodyStream::new(body))
                                         .map_into_boxed_body(),
+                                );
+                            }
+                            if req.path() == "/late" {
+                                actix_rt::time::sleep(Duration::from_secs(3)).await;
+                                return Ok::<_, Error>(
+                                    Response::ok().set_body("late").map_into_boxed_body(),
                                 );
                             }
                             if req.path() == "/gap" {
@@ -371,14 +378,16 @@ fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 /// shutdown one unless `ack_shutdown`; with `zero_window` it advertises
 /// SETTINGS_INITIAL_WINDOW_SIZE = 0 and, without `grant`, never sends WINDOW_UPDATE; with
 /// `grant = (n, every)` it opens the stream's and the connection's window by `n` bytes every
-/// `every` until the stream ends or is reset; with `path` it sends one GET for it. Returns once
-/// the server closes the connection or after `limit`.
+/// `every` until the stream ends or is reset; with `path` it sends one GET for it, at once or,
+/// with `after_goaway`, as soon as the first GOAWAY arrives and before it acks the shutdown PING
+/// that follows it. Returns once the server closes the connection or after `limit`.
 fn raw_hold(
     addr: std::net::SocketAddr,
     ack_shutdown: bool,
     zero_window: bool,
     grant: Option<(u32, Duration)>,
     path: Option<&str>,
+    after_goaway: bool,
     limit: Duration,
 ) -> Held {
     use std::io::{ErrorKind, Read, Write};
@@ -401,14 +410,17 @@ fn raw_hold(
         &[]
     };
     hello.extend(frame(0x4, 0, 0, settings));
-    if let Some(path) = path {
+    let mut request = path.map(|path| {
         // :method GET and :scheme http indexed, :path and :authority as literals.
         let mut block = vec![0x82, 0x86, 0x04, path.len() as u8];
         block.extend(path.as_bytes());
         block.extend([0x01, 9]);
         block.extend(b"localhost");
         // END_HEADERS | END_STREAM
-        hello.extend(frame(0x1, 0x4 | 0x1, 1, &block));
+        frame(0x1, 0x4 | 0x1, 1, &block)
+    });
+    if !after_goaway {
+        hello.extend(request.take().unwrap_or_default());
     }
     sock.write_all(&hello).unwrap();
 
@@ -466,7 +478,7 @@ fn raw_hold(
                 }
                 0x7 => {
                     goaways += 1;
-                    None
+                    request.take()
                 }
                 _ => None,
             };
@@ -511,6 +523,7 @@ async fn hold_granting(
             zero_window,
             grant,
             path,
+            false,
             Duration::from_secs(8),
         )
     })
@@ -562,6 +575,36 @@ async fn h2_idle_connection_withholding_shutdown_ping_ack_is_closed() {
         Duration::from_secs(4),
         2,
     );
+    handle.stop(false).await;
+}
+
+/// A request sent in the idle close's GOAWAY round trip, so at or below the final
+/// last-stream-id and promised service by RFC 9113 section 6.8, is answered in full although
+/// its handler takes 3 s, three keep-alives: the hard close waits while a stream is open, and
+/// the graceful close finishes once the stream does, after the final GOAWAY. Before, the hard
+/// close fired one keep-alive after the first GOAWAY and cut the response. A peer that also
+/// withholds the shutdown PING ack is not served this way: h2 sends no keep-alive PING while its
+/// shutdown PING waits, so the keep-alive PING deadline closes it one keep-alive later, as for
+/// any peer that stops answering PINGs (RFC 9113 section 6.7 requires the ack). hisn #5056.
+#[actix_rt::test]
+async fn h2_stream_accepted_in_goaway_round_trip_is_not_cut() {
+    let (addr, handle) = idle_server();
+    let held = tokio::task::spawn_blocking(move || {
+        raw_hold(
+            addr,
+            true,
+            false,
+            None,
+            Some("/late"),
+            true,
+            Duration::from_secs(8),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(held.resets, 0, "{held:?}");
+    assert_eq!(held.data, 4, "{held:?}");
+    assert_closed(&held, Duration::from_secs(6), 2);
     handle.stop(false).await;
 }
 
